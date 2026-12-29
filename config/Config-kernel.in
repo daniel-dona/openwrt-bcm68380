@@ -894,6 +894,7 @@ config KERNEL_RELAY
 
 config KERNEL_KEXEC
 	bool "Enable kexec support"
+	default y if TARGET_bmips_bcm6838
 
 config KERNEL_PROC_VMCORE
 	bool

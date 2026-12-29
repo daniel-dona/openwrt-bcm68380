@@ -1,0 +1,86 @@
+From: Daniel Doña <daniel-dona@users.noreply.github.com>
+Subject: [PATCH] mips: bmips: add BCM6838 SoC detection
+
+BCM6838 (BCM68380) is a dual-core BMIPS4350 SoC. Add it to the bmips
+quirk, CPU frequency and RAM size tables:
+
+- CPU frequency comes from the OTP bits 18-20 at 0x14e00440
+  (600, 400 or 240 MHz).
+- RAM size is read from the MEMC DDR_CSEND register at 0x12000000,
+  the same layout as BCM6328.
+
+Signed-off-by: Daniel Doña <daniel-dona@users.noreply.github.com>
+---
+--- a/arch/mips/bmips/setup.c
++++ b/arch/mips/bmips/setup.c
+@@ -70,6 +70,11 @@
+ #define BCM6368_PLLD_MDIV_SHIFT	0
+ #define BCM6368_PLLD_MDIV_MASK	(0xff << BCM6368_PLLD_MDIV_SHIFT)
+ 
++#define REG_BCM6838_OTP_BITS0	((void __iomem *)CKSEG1ADDR(0x14e00440))
++#define BCM6838_FREQ_SHIFT	18
++#define BCM6838_FREQ_MASK	(0x7 << BCM6838_FREQ_SHIFT)
++#define BCM6838_MEMC_ADDR	((void __iomem *)CKSEG1ADDR(0x12000000))
++
+ #define REG_BCM63268_MISC_SB	((void __iomem *)CKSEG1ADDR(0x10001814))
+ #define BCM63268_FCVO_SHIFT	21
+ #define BCM63268_FCVO_MASK	(0xf << BCM63268_FCVO_SHIFT)
+@@ -199,6 +204,7 @@
+ 	{ "brcm,bcm6358",		&bcm6358_quirks			},
+ 	{ "brcm,bcm6362",		&bcm6368_quirks			},
+ 	{ "brcm,bcm6368",		&bcm6368_quirks			},
++	{ "brcm,bcm6838",		&bcm6368_quirks			},
+ 	{ "brcm,bcm63168",		&bcm6368_quirks			},
+ 	{ "brcm,bcm63268",		&bcm6368_quirks			},
+ 	{ },
+@@ -331,6 +337,22 @@
+ 	return (((64 * 1000000) / p1) * p2 * ndiv) / m1;
+ }
+ 
++static u32 bcm6838_cpufreq(void)
++{
++	u32 val = __raw_readl(REG_BCM6838_OTP_BITS0);
++
++	switch ((val & BCM6838_FREQ_MASK) >> BCM6838_FREQ_SHIFT) {
++	case 0x0:
++		return 600000000;
++	case 0x1:
++		return 400000000;
++	case 0x2:
++		return 240000000;
++	default:
++		return 0;
++	}
++}
++
+ static u32 bcm63268_cpufreq(void)
+ {
+ 	u32 val = __raw_readl(REG_BCM63268_MISC_SB);
+@@ -356,6 +378,7 @@
+ 	{ "brcm,bcm6358", &bcm6358_cpufreq },
+ 	{ "brcm,bcm6362", &bcm6362_cpufreq },
+ 	{ "brcm,bcm6368", &bcm6368_cpufreq },
++	{ "brcm,bcm6838", &bcm6838_cpufreq },
+ 	{ "brcm,bcm63268", &bcm63268_cpufreq },
+ 	{ /* sentinel */ }
+ };
+@@ -452,6 +475,11 @@
+ 	return _bcm6358_memsize(BCM6368_MEMC_ADDR);
+ }
+ 
++static phys_addr_t bcm6838_memsize(void)
++{
++	return _bcm6328_memsize(BCM6838_MEMC_ADDR);
++}
++
+ static phys_addr_t bcm63268_memsize(void)
+ {
+ 	return _bcm6328_memsize(BCM63268_MEMC_ADDR);
+@@ -463,6 +491,7 @@
+ 	{ "brcm,bcm6358", &bcm6358_memsize },
+ 	{ "brcm,bcm6362", &bcm6362_memsize },
+ 	{ "brcm,bcm6368", &bcm6368_memsize },
++	{ "brcm,bcm6838", &bcm6838_memsize },
+ 	{ "brcm,bcm63268", &bcm63268_memsize },
+ 	{ /* sentinel */ }
+ };
