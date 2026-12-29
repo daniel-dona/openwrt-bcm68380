@@ -339,31 +339,34 @@ static int bcm6318_pcie_probe(struct platform_device *pdev)
 
 	bmips_pci_irq = priv->irq;
 
-	priv->reset = devm_reset_control_get(dev, "pcie");
+	/* Resets and clocks are optional on SoCs whose bootloader has already
+	 * powered up the PCIe block, such as the BCM6838.
+	 */
+	priv->reset = devm_reset_control_get_optional(dev, "pcie");
 	if (IS_ERR(priv->reset))
 		return PTR_ERR(priv->reset);
 
-	priv->reset_ext = devm_reset_control_get(dev, "pcie-ext");
+	priv->reset_ext = devm_reset_control_get_optional(dev, "pcie-ext");
 	if (IS_ERR(priv->reset_ext))
 		return PTR_ERR(priv->reset_ext);
 
-	priv->reset_core = devm_reset_control_get(dev, "pcie-core");
+	priv->reset_core = devm_reset_control_get_optional(dev, "pcie-core");
 	if (IS_ERR(priv->reset_core))
 		return PTR_ERR(priv->reset_core);
 
-	priv->reset_hard = devm_reset_control_get(dev, "pcie-hard");
+	priv->reset_hard = devm_reset_control_get_optional(dev, "pcie-hard");
 	if (IS_ERR(priv->reset_hard))
 		return PTR_ERR(priv->reset_hard);
 
-	priv->clk = devm_clk_get(dev, "pcie");
+	priv->clk = devm_clk_get_optional(dev, "pcie");
 	if (IS_ERR(priv->clk))
 		return PTR_ERR(priv->clk);
 
-	priv->clk25 = devm_clk_get(dev, "pcie25");
+	priv->clk25 = devm_clk_get_optional(dev, "pcie25");
 	if (IS_ERR(priv->clk25))
 		return PTR_ERR(priv->clk25);
 
-	priv->clk_ubus = devm_clk_get(dev, "pcie-ubus");
+	priv->clk_ubus = devm_clk_get_optional(dev, "pcie-ubus");
 	if (IS_ERR(priv->clk_ubus))
 		return PTR_ERR(priv->clk_ubus);
 
