@@ -1,0 +1,101 @@
+From: Daniel Doña <daniel-dona@users.noreply.github.com>
+Subject: [PATCH] phy: bcm63xx-usbh: add BCM6838 USB PHY support
+
+BCM6838 embeds the same USBH block as BCM6318 (register layout and PLLC
+power bits) and the stock CFE has already powered the block up.
+
+Add a "brcm,bcm6838-usbh-phy" variant that initialises and powers on the
+PHY at probe time, and make the reset line optional since the BCM6838
+device tree does not provide one. The EHCI/OHCI nodes of the SoC dtsi
+consume the PHY through the generic "phys" binding as usual.
+
+Signed-off-by: Daniel Doña <daniel-dona@users.noreply.github.com>
+---
+--- a/drivers/phy/broadcom/phy-bcm63xx-usbh.c
++++ b/drivers/phy/broadcom/phy-bcm63xx-usbh.c
+@@ -90,6 +90,9 @@
+ 
+ 	/* UTMI Control 1 bits to set */
+ 	u32 utmictl1_dev_set;
++
++	/* Initialise and power on the PHY at probe time */
++	bool init_on_probe;
+ };
+ 
+ struct bcm63xx_usbh_phy {
+@@ -148,6 +151,32 @@ static const struct bcm63xx_usbh_phy_varia
+ 	.utmictl1_dev_set = USBH_UC1_DEV_MODE_SEL,
+ };
+ 
++static const struct bcm63xx_usbh_phy_variant usbh_bcm6838 = {
++	.regs = {
++		[USBH_BRT_CONTROL1] = -1,
++		[USBH_BRT_CONTROL2] = -1,
++		[USBH_BRT_STATUS1] = -1,
++		[USBH_BRT_STATUS2] = -1,
++		[USBH_UTMI_CONTROL1] = 0x2c,
++		[USBH_TEST_PORT_CONTROL] = 0x1c,
++		[USBH_PLL_CONTROL1] = 0x04,
++		[USBH_SWAP_CONTROL] = 0x0c,
++		[USBH_GENERIC_CONTROL] = -1,
++		[USBH_FRAME_ADJUST_VALUE] = 0x08,
++		[USBH_SETUP] = 0x00,
++		[USBH_MDIO] = 0x14,
++		[USBH_MDIO32] = 0x18,
++		[USBH_USB_SIM_CONTROL] = 0x20,
++	},
++	.power_pllc_clr = USBH_6318_PLLC_PLL_IDDQ_PWRDN,
++	.power_pllc_set = USBH_6318_PLLC_PLL_SUSPEND_EN,
++	.setup_set = USBH_S_IOC,
++	.swapctl_dev_set = USBH_SC_USB_DEVICE_SEL,
++	.usc_set = USBH_USC_LADDR_SEL,
++	.utmictl1_dev_set = USBH_UC1_DEV_MODE_SEL,
++	.init_on_probe = true,
++};
++
+ static const struct bcm63xx_usbh_phy_variant usbh_bcm6358 = {
+ 	.regs = {
+ 		[USBH_BRT_CONTROL1] = -1,
+@@ -381,6 +410,7 @@ static int bcm63xx_usbh_phy_probe(struc
+ 	const struct bcm63xx_usbh_phy_variant *variant;
+ 	struct phy *phy;
+ 	struct phy_provider *phy_provider;
++	int ret;
+ 
+ 	usbh = devm_kzalloc(dev, sizeof(*usbh), GFP_KERNEL);
+ 	if (!usbh)
+@@ -396,7 +426,7 @@ static int bcm63xx_usbh_phy_probe(struc
+ 	if (IS_ERR(usbh->base))
+ 		return PTR_ERR(usbh->base);
+ 
+-	usbh->reset = devm_reset_control_get_exclusive(dev, NULL);
++	usbh->reset = devm_reset_control_get_optional_exclusive(dev, NULL);
+ 	if (IS_ERR(usbh->reset)) {
+ 		if (PTR_ERR(usbh->reset) != -EPROBE_DEFER)
+ 			dev_err(dev, "failed to get reset\n");
+@@ -419,7 +449,17 @@ static int bcm63xx_usbh_phy_probe(struc
+ 
+ 	platform_set_drvdata(pdev, usbh);
+ 	phy_set_drvdata(phy, usbh);
+ 
++	if (variant->init_on_probe) {
++		ret = bcm63xx_usbh_phy_init(phy);
++		if (ret)
++			return ret;
++
++		ret = bcm63xx_usbh_phy_power_on(phy);
++		if (ret)
++			return ret;
++	}
++
+ 	phy_provider = devm_of_phy_provider_register(dev,
+ 						     bcm63xx_usbh_phy_xlate);
+ 	if (IS_ERR(phy_provider)) {
+@@ -438,6 +478,7 @@ static const struct of_device_id bcm63xx_
+ 	{ .compatible = "brcm,bcm6358-usbh-phy", .data = &usbh_bcm6358 },
+ 	{ .compatible = "brcm,bcm6362-usbh-phy", .data = &usbh_bcm6368 },
+ 	{ .compatible = "brcm,bcm6368-usbh-phy", .data = &usbh_bcm6368 },
++	{ .compatible = "brcm,bcm6838-usbh-phy", .data = &usbh_bcm6838 },
+ 	{ .compatible = "brcm,bcm63268-usbh-phy", .data = &usbh_bcm63268 },
+ 	{ /* sentinel */ }
+ };
