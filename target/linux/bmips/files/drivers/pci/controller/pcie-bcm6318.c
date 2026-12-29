@@ -10,6 +10,7 @@
 #include <linux/clk.h>
 #include <linux/init.h>
 #include <linux/delay.h>
+#include <linux/io.h>
 #include <linux/kernel.h>
 #include <linux/mm.h>
 #include <linux/module.h>
@@ -98,8 +99,20 @@
 
 #define PCIE_DEVICE_OFFSET		0x9000
 
+#define PCIE_MDIO_ADDR_REG		0x1100
+#define PCIE_MDIO_WR_DATA_REG		0x1104
+#define PCIE_MDIO_RD_DATA_REG		0x1108
+#define MDIO_READ_START			(1 << 20)
+/* Bit 31 of the data register: a read sets it once completed, a write
+ * sets it to start and the hardware clears it once completed. */
+#define MDIO_START_DONE		(1 << 31)
+
+#define BCM6838_PERF_PCIE_SOFT_RESET_LO	0x14e0008c
+#define BCM6838_PERF_PCIE0_CORE_RESET	(1 << 0)
+
 struct bcm6318_pcie {
 	void __iomem *base;
+	void __iomem *perf;
 	int irq;
 	struct clk *clk;
 	struct clk *clk25;
@@ -229,6 +242,81 @@ static struct pci_controller bcm6318_pcie_controller = {
 	.mem_resource = &bcm6318_pcie_mem_resource,
 };
 
+static u16 bcm6318_pcie_mdio_read(struct bcm6318_pcie *priv, u16 phyad,
+				  u16 regad)
+{
+	u32 data = MDIO_READ_START | ((phyad & 0xf) << 16) | (regad & 0x1f);
+	int timeout;
+
+	__raw_writel(data, priv->base + PCIE_MDIO_ADDR_REG);
+	udelay(1000);
+
+	for (timeout = 2; timeout > 0; timeout--) {
+		data = __raw_readl(priv->base + PCIE_MDIO_RD_DATA_REG);
+		if (data & MDIO_START_DONE)
+			return data & 0xffff;
+		udelay(1000);
+	}
+
+	/* MDIO read timeout: the value is a sentinel, not PHY data. */
+	return 0xdead;
+}
+
+static void bcm6318_pcie_mdio_write(struct bcm6318_pcie *priv, u16 phyad,
+				    u16 regad, u16 wrdata)
+{
+	u32 data = ((phyad & 0xf) << 16) | (regad & 0x1f);
+	int timeout;
+
+	__raw_writel(data, priv->base + PCIE_MDIO_ADDR_REG);
+	udelay(1000);
+
+	__raw_writel(MDIO_START_DONE | wrdata,
+		     priv->base + PCIE_MDIO_WR_DATA_REG);
+	udelay(1000);
+
+	for (timeout = 2; timeout > 0; timeout--) {
+		data = __raw_readl(priv->base + PCIE_MDIO_WR_DATA_REG);
+		if (!(data & MDIO_START_DONE))
+			return;
+		udelay(1000);
+	}
+}
+
+/* SerDes tuning the stock pci-bcm963xx.c bcm63xx_pcie_phy_mode_config()
+ * applies to port 0 on BCM96838/6838 (CONFIG_BCM96838 branch).
+ */
+static void bcm6318_pcie_bcm6838_phy_config(struct bcm6318_pcie *priv)
+{
+	u16 data;
+
+	bcm6318_pcie_mdio_write(priv, 0, 0x1f, 0x8080);
+	data = bcm6318_pcie_mdio_read(priv, 0, 0x1a);
+	bcm6318_pcie_mdio_write(priv, 0, 0x1a, data | 0x800);
+
+	bcm6318_pcie_mdio_write(priv, 0, 0x1f, 0x8400);
+	data = bcm6318_pcie_mdio_read(priv, 0, 0x1d);
+	bcm6318_pcie_mdio_write(priv, 0, 0x1d, (data & 0xffc7) | 0x8);
+}
+
+/* BCM6838 leaves the PCIe-0 core held in reset (PERF->pcie_softResetB_lo
+ * bit 0 = 0) after POR; the stock driver releases it after programming the
+ * SerDes (bcm63xx_pcie_pcie_reset(), CONFIG_BCM96838 branch). Without this
+ * DLSTATUS.PHYLINKUP stays 0 and no endpoint is enumerated behind the RC.
+ */
+static void bcm6318_pcie_bcm6838_reset_core(struct bcm6318_pcie *priv)
+{
+	u32 val;
+
+	val = __raw_readl(priv->perf);
+	__raw_writel(val & ~BCM6838_PERF_PCIE0_CORE_RESET, priv->perf);
+	bcm6318_pcie_bcm6838_phy_config(priv);
+	mdelay(10);
+	val = __raw_readl(priv->perf);
+	__raw_writel(val | BCM6838_PERF_PCIE0_CORE_RESET, priv->perf);
+	mdelay(10);
+}
+
 static void bcm6318_pcie_reset(struct bcm6318_pcie *priv)
 {
 	u32 val;
@@ -250,6 +338,9 @@ static void bcm6318_pcie_reset(struct bcm6318_pcie *priv)
 	val &= ~HARD_DEBUG_SERDES_IDDQ;
 	__raw_writel(val, priv->base + PCIE_HARD_DEBUG_REG);
 	mdelay(10);
+
+	if (priv->perf)
+		bcm6318_pcie_bcm6838_reset_core(priv);
 
 	reset_control_deassert(priv->reset_core);
 	mdelay(200);
@@ -339,9 +430,16 @@ static int bcm6318_pcie_probe(struct platform_device *pdev)
 
 	bmips_pci_irq = priv->irq;
 
-	/* Resets and clocks are optional on SoCs whose bootloader has already
-	 * powered up the PCIe block, such as the BCM6838.
-	 */
+	if (of_device_is_compatible(np, "brcm,bcm6838-pcie")) {
+		priv->perf = devm_ioremap(dev, BCM6838_PERF_PCIE_SOFT_RESET_LO, 4);
+		if (!priv->perf)
+			return -ENOMEM;
+	}
+
+	/* Resets and clocks are optional: the BCM6838 device tree describes
+	 * none of them, as the stock CFE has already powered the block up;
+	 * the core reset is released through the PERF register
+	 * (bcm6318_pcie_bcm6838_reset_core). */
 	priv->reset = devm_reset_control_get_optional(dev, "pcie");
 	if (IS_ERR(priv->reset))
 		return PTR_ERR(priv->reset);
@@ -404,6 +502,7 @@ static int bcm6318_pcie_probe(struct platform_device *pdev)
 }
 
 static const struct of_device_id bcm6318_pcie_of_match[] = {
+	{ .compatible = "brcm,bcm6838-pcie", },
 	{ .compatible = "brcm,bcm6318-pcie", },
 	{ /* sentinel */ }
 };
