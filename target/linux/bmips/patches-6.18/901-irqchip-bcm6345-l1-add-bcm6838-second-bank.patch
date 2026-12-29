@@ -1,0 +1,279 @@
+From: Daniel Doña <daniel-dona@users.noreply.github.com>
+Subject: [PATCH] irqchip: bcm6345-l1: add support for a second interrupt bank
+
+BCM6838 has 64 peripheral interrupts split in two banks of one word each.
+The second bank (IRQs 32-63) lives in a separate register area
+(0x14e00348/0x14e00350) instead of being contiguous with the first one
+(0x14e00040/0x14e00048), so it cannot be described as a single region
+per CPU.
+
+Model each "reg" entry as one interrupt bank of a CPU: the regions of
+the first bank are listed one per CPU (as before), followed by the
+regions of the second bank. SoCs with a single bank keep the original
+layout and behaviour.
+
+Signed-off-by: Daniel Doña <daniel-dona@users.noreply.github.com>
+---
+--- a/drivers/irqchip/irq-bcm6345-l1.c
++++ b/drivers/irqchip/irq-bcm6345-l1.c
+@@ -43,6 +43,23 @@
+  *
+  * IRQs are numbered in CPU native endian order
+  * (which is big-endian in these examples)
++ *
++ * BCM6838 has a single word per bank and two separate banks; the
++ * regions of the second bank (IRQs 32-63) are listed in "reg" after
++ * the regions of the first bank, one per CPU:
++ *
++ * BCM6838:
++ *   0x14e0_0040: CPU0_W0_ENABLE
++ *   0x14e0_0044: CPU0_W0_STATUS		IRQs 0-31
++ *   0x14e0_0048: CPU1_W0_ENABLE
++ *   0x14e0_004c: CPU1_W0_STATUS		IRQs 0-31
++ *   0x14e0_0348: CPU0_W1_ENABLE
++ *   0x14e0_034c: CPU0_W1_STATUS		IRQs 32-63
++ *   0x14e0_0350: CPU1_W1_ENABLE
++ *   0x14e0_0354: CPU1_W1_STATUS		IRQs 32-63
++ *
++ * On BCM6838 the pair at 0x14e0_0048 is the one driven by IP4 (Linux
++ * CPU0); see the "reg" order in bcm6838.dtsi.
+  */
+ 
+ #define pr_fmt(fmt)	KBUILD_MODNAME	": " fmt
+@@ -69,12 +83,15 @@
+ 
+ #define IRQS_PER_WORD		32
+ #define REG_BYTES_PER_IRQ_WORD	(sizeof(u32) * 2)
++#define BCM6345_L1_MAX_BANKS	2
+ 
+ struct bcm6345_l1_cpu;
+ 
+ struct bcm6345_l1_chip {
+ 	raw_spinlock_t		lock;
+ 	unsigned int		n_words;
++	unsigned int		n_banks;
++	unsigned int		n_cpus;
+ 	struct irq_domain	*domain;
+ 	struct cpumask		cpumask;
+ 	struct bcm6345_l1_cpu	*cpus[NR_CPUS];
+@@ -82,7 +99,7 @@ struct bcm6345_l1_chip {
+ 
+ struct bcm6345_l1_cpu {
+ 	struct bcm6345_l1_chip	*intc;
+-	void __iomem		*map_base;
++	void __iomem		*map_base[BCM6345_L1_MAX_BANKS];
+ 	unsigned int		parent_irq;
+ 	u32			enable_cache[];
+ };
+@@ -107,6 +124,28 @@ static inline unsigned int reg_status(st
+ #endif
+ }
+ 
++/* Address of the ENABLE/STATUS register of an IRQ word counted over
++ * all the banks of the CPU: word w of bank b is register w of the
++ * region cpu->map_base[b].
++ */
++static inline void __iomem *cpu_enable_reg(const struct bcm6345_l1_cpu *cpu,
++					   unsigned int word)
++{
++	struct bcm6345_l1_chip *intc = cpu->intc;
++
++	return cpu->map_base[word / intc->n_words] +
++		reg_enable(intc, word % intc->n_words);
++}
++
++static inline void __iomem *cpu_status_reg(const struct bcm6345_l1_cpu *cpu,
++					   unsigned int word)
++{
++	struct bcm6345_l1_chip *intc = cpu->intc;
++
++	return cpu->map_base[word / intc->n_words] +
++		reg_status(intc, word % intc->n_words);
++}
++
+ static inline unsigned int cpu_for_irq(struct bcm6345_l1_chip *intc,
+ 					struct irq_data *d)
+ {
+@@ -122,13 +161,13 @@ static void bcm6345_l1_irq_handle(struct
+ 
+ 	chained_irq_enter(chip, desc);
+ 
+-	for (idx = 0; idx < intc->n_words; idx++) {
++	for (idx = 0; idx < intc->n_words * intc->n_banks; idx++) {
+ 		int base = idx * IRQS_PER_WORD;
+ 		unsigned long pending;
+ 		irq_hw_number_t hwirq;
+ 
+-		pending = __raw_readl(cpu->map_base + reg_status(intc, idx));
+-		pending &= __raw_readl(cpu->map_base + reg_enable(intc, idx));
++		pending = __raw_readl(cpu_status_reg(cpu, idx));
++		pending &= __raw_readl(cpu_enable_reg(cpu, idx));
+ 
+ 		for_each_set_bit(hwirq, &pending, IRQS_PER_WORD) {
+ 			if (generic_handle_domain_irq(intc->domain, base + hwirq))
+@@ -144,11 +183,12 @@ static inline void __bcm6345_l1_unmask(s
+ 	struct bcm6345_l1_chip *intc = irq_data_get_irq_chip_data(d);
+ 	u32 word = d->hwirq / IRQS_PER_WORD;
+ 	u32 mask = BIT(d->hwirq % IRQS_PER_WORD);
++	struct bcm6345_l1_cpu *cpu;
+ 	unsigned int cpu_idx = cpu_for_irq(intc, d);
+ 
+-	intc->cpus[cpu_idx]->enable_cache[word] |= mask;
+-	__raw_writel(intc->cpus[cpu_idx]->enable_cache[word],
+-		intc->cpus[cpu_idx]->map_base + reg_enable(intc, word));
++	cpu = intc->cpus[cpu_idx];
++	cpu->enable_cache[word] |= mask;
++	__raw_writel(cpu->enable_cache[word], cpu_enable_reg(cpu, word));
+ }
+ 
+ static inline void __bcm6345_l1_mask(struct irq_data *d)
+@@ -156,11 +196,12 @@ static inline void __bcm6345_l1_mask(str
+ 	struct bcm6345_l1_chip *intc = irq_data_get_irq_chip_data(d);
+ 	u32 word = d->hwirq / IRQS_PER_WORD;
+ 	u32 mask = BIT(d->hwirq % IRQS_PER_WORD);
++	struct bcm6345_l1_cpu *cpu;
+ 	unsigned int cpu_idx = cpu_for_irq(intc, d);
+ 
+-	intc->cpus[cpu_idx]->enable_cache[word] &= ~mask;
+-	__raw_writel(intc->cpus[cpu_idx]->enable_cache[word],
+-		intc->cpus[cpu_idx]->map_base + reg_enable(intc, word));
++	cpu = intc->cpus[cpu_idx];
++	cpu->enable_cache[word] &= ~mask;
++	__raw_writel(cpu->enable_cache[word], cpu_enable_reg(cpu, word));
+ }
+ 
+ static void bcm6345_l1_unmask(struct irq_data *d)
+@@ -223,37 +264,53 @@ static int __init bcm6345_l1_init_one(st
+ 				      unsigned int idx,
+ 				      struct bcm6345_l1_chip *intc)
+ {
+-	struct resource res;
+-	resource_size_t sz;
++	struct resource res[BCM6345_L1_MAX_BANKS];
+ 	struct bcm6345_l1_cpu *cpu;
+-	unsigned int i, n_words;
++	unsigned int i, bank;
+ 
+-	if (of_address_to_resource(dn, idx, &res))
+-		return -EINVAL;
+-	sz = resource_size(&res);
+-	n_words = sz / REG_BYTES_PER_IRQ_WORD;
+-
+-	if (!intc->n_words)
+-		intc->n_words = n_words;
+-	else if (intc->n_words != n_words)
+-		return -EINVAL;
++	for (bank = 0; bank < intc->n_banks; bank++) {
++		unsigned int n_words;
++		resource_size_t sz;
++
++		if (of_address_to_resource(dn, idx + bank * intc->n_cpus,
++					   &res[bank]))
++			return -EINVAL;
++		sz = resource_size(&res[bank]);
++		n_words = sz / REG_BYTES_PER_IRQ_WORD;
++
++		if (!intc->n_words)
++			intc->n_words = n_words;
++		else if (intc->n_words != n_words)
++			return -EINVAL;
++	}
+ 
+-	cpu = intc->cpus[idx] = kzalloc(struct_size(cpu, enable_cache, n_words),
++	cpu = intc->cpus[idx] = kzalloc(struct_size(cpu, enable_cache,
++						   intc->n_words * intc->n_banks),
+ 					GFP_KERNEL);
+ 	if (!cpu)
+ 		return -ENOMEM;
+ 
+ 	cpu->intc = intc;
+-	cpu->map_base = ioremap(res.start, sz);
+-	if (!cpu->map_base)
+-		return -ENOMEM;
+ 
+-	if (!request_mem_region(res.start, sz, res.name))
+-		pr_err("failed to request intc memory");
++	for (bank = 0; bank < intc->n_banks; bank++) {
++		resource_size_t sz = resource_size(&res[bank]);
++
++		cpu->map_base[bank] = ioremap(res[bank].start, sz);
++		if (!cpu->map_base[bank]) {
++			while (bank--)
++				iounmap(cpu->map_base[bank]);
++			kfree(cpu);
++			intc->cpus[idx] = NULL;
++			return -ENOMEM;
++		}
++
++		if (!request_mem_region(res[bank].start, sz, res[bank].name))
++			pr_err("failed to request intc memory");
+ 
+-	for (i = 0; i < n_words; i++) {
+-		cpu->enable_cache[i] = 0;
+-		__raw_writel(0, cpu->map_base + reg_enable(intc, i));
++		for (i = 0; i < intc->n_words; i++) {
++			cpu->enable_cache[bank * intc->n_words + i] = 0;
++			__raw_writel(0, cpu->map_base[bank] + reg_enable(intc, i));
++		}
+ 	}
+ 
+ 	cpu->parent_irq = irq_of_parse_and_map(dn, idx);
+@@ -300,6 +357,18 @@ static int __init bcm6345_l1_of_init(str
+ 	if (!intc)
+ 		return -ENOMEM;
+ 
++	/* "reg" holds one region per CPU and interrupt bank: the regions
++	 * of each bank are listed one per CPU, banks in order.
++	 */
++	intc->n_cpus = of_irq_count(dn);
++	intc->n_banks = intc->n_cpus ?
++		of_address_count(dn) / intc->n_cpus : 0;
++	if (!intc->n_banks || intc->n_banks > BCM6345_L1_MAX_BANKS ||
++	    of_address_count(dn) != intc->n_cpus * intc->n_banks) {
++		ret = -EINVAL;
++		goto out_free;
++	}
++
+ 	for_each_possible_cpu(idx) {
+ 		ret = bcm6345_l1_init_one(dn, idx, intc);
+ 		if (ret)
+@@ -316,7 +385,8 @@ static int __init bcm6345_l1_of_init(str
+ 
+ 	raw_spin_lock_init(&intc->lock);
+ 
+-	intc->domain = irq_domain_create_linear(of_fwnode_handle(dn), IRQS_PER_WORD * intc->n_words,
++	intc->domain = irq_domain_create_linear(of_fwnode_handle(dn),
++						IRQS_PER_WORD * intc->n_words * intc->n_banks,
+ 					     &bcm6345_l1_domain_ops,
+ 					     intc);
+ 	if (!intc->domain) {
+@@ -325,7 +395,7 @@ static int __init bcm6345_l1_of_init(str
+ 	}
+ 
+ 	pr_info("registered BCM6345 L1 intc (IRQs: %d)\n",
+-			IRQS_PER_WORD * intc->n_words);
++			IRQS_PER_WORD * intc->n_words * intc->n_banks);
+ 	for_each_cpu(idx, &intc->cpumask) {
+ 		struct bcm6345_l1_cpu *cpu = intc->cpus[idx];
+ 
+@@ -337,12 +407,15 @@ static int __init bcm6345_l1_of_init(str
+ out_unmap:
+ 	for_each_possible_cpu(idx) {
+ 		struct bcm6345_l1_cpu *cpu = intc->cpus[idx];
++		unsigned int bank;
+ 
+-		if (cpu) {
+-			if (cpu->map_base)
+-				iounmap(cpu->map_base);
+-			kfree(cpu);
+-		}
++		if (!cpu)
++			continue;
++
++		for (bank = 0; bank < intc->n_banks; bank++)
++			if (cpu->map_base[bank])
++				iounmap(cpu->map_base[bank]);
++		kfree(cpu);
+ 	}
+ out_free:
+ 	kfree(intc);
